@@ -28,6 +28,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
+import com.google.devtools.build.lib.actions.ActionInputHelper;
 import com.google.devtools.build.lib.actions.ActionInputMap;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
@@ -301,6 +302,44 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
         .isEmpty();
   }
 
+  @Test
+  public void outputDepsProto_withoutPathMapping_writtenBySpawn() throws Exception {
+    useConfiguration("--java_header_compilation=true");
+    scratch.file(
+        "java/com/google/test/BUILD",
+        """
+        load("@rules_java//java:defs.bzl", "java_library")
+        java_library(
+            name = "a",
+            srcs = ["A.java"],
+            deps = [":b"],
+        )
+        java_library(
+            name = "b",
+            srcs = ["b.java"],
+        )
+        """);
+    var compileAction =
+        (JavaCompileAction) getGeneratingActionForLabel("//java/com/google/test:liba.jar");
+    var turbineAction = getTurbineAction(compileAction);
+
+    assertThat(getJavacArguments(compileAction))
+        .containsAtLeast(
+            "--output_deps_proto", getOutputDepsProto(compileAction).getExecPathString())
+        .inOrder();
+    assertThat(paramFileArgsForAction(turbineAction))
+        .containsAtLeast("--output_deps", getOutputDepsProto(turbineAction).getExecPathString())
+        .inOrder();
+    assertThat(turbineAction).isInstanceOf(JavaHeaderCompileAction.class);
+    assertThat(turbineAction.mayModifySpawnOutputsAfterExecution()).isFalse();
+  }
+
+  private static Artifact getOutputDepsProto(Action action) {
+    return action.getOutputs().stream()
+        .filter(output -> output.getFilename().endsWith(".jdeps"))
+        .collect(onlyElement());
+  }
+
   private CommandAction getTurbineAction(JavaCompileAction compileAction) throws Exception {
     return (CommandAction)
         getGeneratingAction(getBinArtifacts(compileAction).collect(onlyElement()));
@@ -531,21 +570,24 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
                     .setPath(depAdditionalTransitive.getRootRelativePath().getPathString()))
             .build();
 
+    var spawnOutputDepsProto =
+        ActionInputHelper.fromPath(outputDepsProto.getExecPathString() + ".unstripped");
     SpawnResult spawnResult =
         new SpawnResult.Builder()
             .setStatus(Status.SUCCESS)
             .setRunnerName("test")
-            .setInMemoryOutput(outputDepsProto, executorJdeps.toByteString())
+            .setInMemoryOutput(spawnOutputDepsProto, executorJdeps.toByteString())
             .build();
 
     ActionExecutionContext actionExecutionContext = mock(ActionExecutionContext.class);
     when(actionExecutionContext.getInputPath(outputDepsProto))
-        .thenReturn(fs.getPath("/nonexistent"));
+        .thenReturn(fs.getPath("/liba.jdeps"));
 
     Deps.Dependencies fullOutputDeps =
         JavaCompileAction.createFullOutputDeps(
             spawnResult,
             outputDepsProto,
+            spawnOutputDepsProto,
             NestedSetBuilder.create(Order.STABLE_ORDER, depRootRelative, depMapped, depUnmapped),
             NestedSetBuilder.create(Order.STABLE_ORDER, depAdditionalTransitive),
             actionExecutionContext,
@@ -555,6 +597,27 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
         .containsExactly(
             depRootRelative.getExecPathString(),
             depMapped.getExecPathString(),
+            depUnmapped.getExecPathString(),
+            depAdditionalTransitive.getExecPathString())
+        .inOrder();
+
+    Deps.Dependencies noopMapperFullOutputDeps =
+        JavaCompileAction.createFullOutputDeps(
+            spawnResult,
+            outputDepsProto,
+            spawnOutputDepsProto,
+            NestedSetBuilder.create(Order.STABLE_ORDER, depRootRelative, depMapped, depUnmapped),
+            NestedSetBuilder.create(Order.STABLE_ORDER, depAdditionalTransitive),
+            actionExecutionContext,
+            PathMapper.NOOP);
+
+    assertThat(
+            noopMapperFullOutputDeps.getDependencyList().stream()
+                .map(Deps.Dependency::getPath)
+                .toList())
+        .containsExactly(
+            depRootRelative.getExecPathString(),
+            pathMapper.getMappedExecPathString(depMapped),
             depUnmapped.getExecPathString(),
             depAdditionalTransitive.getExecPathString())
         .inOrder();
